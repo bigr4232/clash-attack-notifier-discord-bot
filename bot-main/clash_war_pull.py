@@ -105,12 +105,16 @@ async def getCurrentWar(cc):
 
 # Fetch the current war, retrying API/network errors until `war` has only `giveUpAt` seconds left.
 # CoC API outages can last hours, so a fixed number of retries isn't enough.
+# Maintenance pushes the war's end back, so `war`'s end time can't be trusted then: wait it out instead.
 async def fetchWarWithRetry(cc, war, giveUpAt, delay=30):
     attempt = 0
     while True:
         attempt += 1
         try:
             return await getCurrentWar(cc)
+        except coc.Maintenance:
+            logger.warning(f'CoC API under maintenance (attempt {attempt}). Retrying in {delay}s.')
+            await asyncio.sleep(delay)
         except Exception as e:
             if war.end_time.seconds_until - delay <= giveUpAt:
                 raise
@@ -208,14 +212,22 @@ def returnTime(seconds):
 
 # Sleep until `interval` seconds before the war ends, then remind everyone who still has attacks left.
 # If the API is down, keep retrying until the next reminder (`nextInterval`) is due and send this one late.
+# Maintenance can push the end of the war back, so the end time is checked again after each sleep.
+# Returns the war with the latest known end time, for scheduling the next reminder.
 async def updateAndNotify(cc, war, interval, nextInterval):
     logger.debug('waiting till next notification interval')
-    await asyncio.sleep(max(0, war.end_time.seconds_until - interval))
-    war = await fetchWarWithRetry(cc, war, nextInterval)
-    if war is None or war.state != 'inWar':
-        logger.debug('War is no longer in battle day, skipping reminder')
-        return
-    timeLeft = war.end_time.seconds_until
+    while True:
+        await asyncio.sleep(max(0, war.end_time.seconds_until - interval))
+        latestWar = await fetchWarWithRetry(cc, war, nextInterval)
+        # Compare opponents rather than start times, which could move along with the end time
+        if latestWar is None or latestWar.state != 'inWar' or latestWar.opponent.tag != war.opponent.tag:
+            logger.debug('War is no longer in battle day, skipping reminder')
+            return war
+        war = latestWar
+        timeLeft = war.end_time.seconds_until
+        if timeLeft <= interval + 30:  # allow for rounding and clock skew
+            break
+        logger.info(f'War end was pushed back, {timeLeft}s left. Waiting to send the {interval}s reminder.')
     logger.debug(f'notify with time {timeLeft}')
     await removeFinishedAttackers(cc, war)
     remainingTime = returnTime(timeLeft)
@@ -226,6 +238,7 @@ async def updateAndNotify(cc, war, interval, nextInterval):
         if acc and acc not in notifiedPlayers:
             await notifyUserAttackTime(acc.discordID, remainingTime)
             notifiedPlayers.add(acc)
+    return war
 
 # Sends notifications to players who haven't attacked at each interval
 async def war_notifier(war, cc):
@@ -237,7 +250,7 @@ async def war_notifier(war, cc):
             # Skip reminders whose time already passed or that were already sent for this war
             if war.end_time.seconds_until > interval and (key, interval) not in sentReminders:
                 try:
-                    await updateAndNotify(cc, war, interval, nextInterval)
+                    war = await updateAndNotify(cc, war, interval, nextInterval)
                 except Exception as e:
                     # Keep going so the later reminders still go out
                     logger.error(f'Skipped the reminder for {returnTime(interval)}: {e!r}', exc_info=True)
