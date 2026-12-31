@@ -11,7 +11,7 @@ from account_linker import discordTagMapping, clashTagMapping, updateAccounts
 import time
 
 # Globals
-__version__ = '1.1.24'
+__version__ = '1.1.25'
 playersMissingAttacks = set()
 clan_tags = list()
 content = config_loader.loadYaml()
